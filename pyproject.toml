@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agy-mcp-bridge"
+version = "0.1.0"
+description = "基于官方 FastMCP 与 OAuth 2.1 的本机 Antigravity CLI 默认 Agent 异步桥接服务"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0,<3.0.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.scripts]
+agy-mcp-bridge = "agy_mcp_bridge.server:main"
+agy-mcp-daemon = "agy_mcp_bridge.start_daemon:main"
+agy-mcp-monitor = "agy_mcp_bridge.monitor_ui:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agy_mcp_bridge"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

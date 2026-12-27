@@ -1,0 +1,26 @@
+# 本地敏感配置与运行时持久化状态（绝不纳入版本控制）
+config.json
+state/
+
+# 虚拟环境与缓存产物
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.log
+*.tmp
+
+# 备份与合并残留
+*.bak
+*.orig
+
+# 打包与构建产物
+dist/
+build/
+*.egg-info/
+
+# 编辑器与操作系统杂项
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
