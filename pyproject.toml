@@ -9,6 +9,7 @@ description = "基于官方 FastMCP 与 OAuth 2.1 的本机 Antigravity CLI 默�
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.0.0,<3.0.0",
+    "pywebview>=6.2.1",
     "uvicorn>=0.30.0",
 ]
 

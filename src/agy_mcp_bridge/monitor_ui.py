@@ -1,16 +1,19 @@
-"""AGY MCP Bridge 本地监控上位机（零依赖 tkinter 原生桌面窗口）。
+"""AGY MCP Bridge 本地监控上位机（零端口 pywebview Fluent 2 桌面壳 + 原生 Tk 兜底）。
 
 安全说明：
-- 纯本地桌面 UI，不监听任何网络端口，不触及公网暴露面；
-- 不读取也不显示 `oauth_client_secret`、`approval_passcode` 等敏感凭证；
+- 纯本地桌面 UI，强制 `http_server=False` 并通过 `file://` URI 与 `js_api` 进程内桥接通信，
+  严禁监听任何 TCP/HTTP 网络端口，不触及公网暴露面；
+- 不读取也不向前端暴露 `oauth_client_secret`、`approval_passcode` 等敏感凭证；
 - 只读解析 `state/tasks.json`、`state/server.log`、`state/security.log` 与 `state/restart.log`，
   绝不实例化 `AgyTaskManager` 避免误改运行中任务状态。
 """
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,7 +22,9 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,11 +46,16 @@ TASKS_PATH = STATE_DIR / "tasks.json"
 LOG_PATH = STATE_DIR / "server.log"
 SECURITY_LOG_PATH = STATE_DIR / "security.log"
 RESTART_LOG_PATH = STATE_DIR / "restart.log"
+WEB_ASSETS_DIR = PACKAGE_DIR / "monitor_web"
+WEB_INDEX_PATH = WEB_ASSETS_DIR / "index.html"
+WEBVIEW_STORAGE_DIR = STATE_DIR / "monitor_webview2"
 DAEMON_SCRIPT = PACKAGE_DIR / "start_daemon.py"
 PYTHONW_EXE = BASE_DIR / ".venv" / "Scripts" / "pythonw.exe"
 TASK_NAME = "AGY-MCP-Bridge"
 DEFAULT_TAILSCALE_EXE = Path(r"C:\Program Files\Tailscale\tailscale.exe")
 NO_WINDOW_FLAG = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+_LOGGER = logging.getLogger(__name__)
 
 STATUS_LABELS = {
     "queued": "排队中",
@@ -666,16 +676,33 @@ def _start_bridge_service(cfg: BridgeConfig) -> str:
         via = f"计划任务 {TASK_NAME}"
     else:
         exe = str(PYTHONW_EXE) if PYTHONW_EXE.exists() else sys.executable
-        flags = NO_WINDOW_FLAG | getattr(subprocess, "DETACHED_PROCESS", 0)
-        subprocess.Popen(
-            [exe, str(DAEMON_SCRIPT)],
-            cwd=str(BASE_DIR),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=flags,
-            close_fds=True,
-        )
+        # 严禁将 DETACHED_PROCESS 与 CREATE_NO_WINDOW 混用（Windows 下互斥易致静默退出），
+        # 参照 server.py / restart_worker.py 使用 CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP [| CREATE_BREAKAWAY_FROM_JOB]
+        new_group_flag = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        breakaway_flag = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+        primary_flags = NO_WINDOW_FLAG | new_group_flag | breakaway_flag
+        fallback_flags = NO_WINDOW_FLAG | new_group_flag
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(BASE_DIR),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        try:
+            subprocess.Popen(
+                [exe, str(DAEMON_SCRIPT)],
+                creationflags=primary_flags,
+                **popen_kwargs,
+            )
+        except (OSError, PermissionError):
+            if fallback_flags == primary_flags:
+                raise
+            subprocess.Popen(
+                [exe, str(DAEMON_SCRIPT)],
+                creationflags=fallback_flags,
+                **popen_kwargs,
+            )
         via = "pythonw 兜底模式"
 
     for _ in range(16):
@@ -1718,8 +1745,558 @@ class MonitorApp:
         self.root.destroy()
 
 
-def main() -> None:
-    """开启高 DPI 适配并启动监控窗口主循环。"""
+def _detect_windows_dark_mode() -> bool:
+    """读取 Windows 应用深浅色偏好，用于窗口初始背景与标题栏主题同步。"""
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+            return int(value) == 0
+    except Exception:
+        return False
+
+
+def _apply_win11_titlebar_theme(hwnd: int, is_dark: bool) -> bool:
+    """通过 Windows DWM API 同步窗口标题栏深浅色（支持 Windows 11 及新版 Windows 10）。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        dwmapi = ctypes.windll.dwmapi
+        value = ctypes.c_int(1 if is_dark else 0)
+        # 属性 20 适用于 Windows 11 / Win10 2004+，属性 19 兼容更早期 Win10
+        for attr in (20, 19):
+            hr = dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_uint(attr),
+                ctypes.byref(value),
+                ctypes.sizeof(value),
+            )
+            if hr == 0:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _set_windows_clipboard(text: str) -> None:
+    """无黑框将 UTF-8 文本写入系统剪贴板（用于本地 WebView 可靠复制）。"""
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["clip.exe"],
+            input=text.encode("utf-16le"),
+            capture_output=True,
+            timeout=5,
+            creationflags=NO_WINDOW_FLAG,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return
+    # 非 Windows 或 clip 异常时兜底使用 Tk 剪贴板
+    tmp = tk.Tk()
+    try:
+        tmp.withdraw()
+        tmp.clipboard_clear()
+        tmp.clipboard_append(text)
+        tmp.update()
+    finally:
+        tmp.destroy()
+
+
+def build_task_view_record(rec: dict[str, Any], now_utc: datetime | None = None) -> dict[str, Any]:
+    """将单条任务字典整理为前端展示结构（只读且完整保留 `format_task_detail_text` 输出）。"""
+    status_raw = str(rec.get("status") or "")
+    status_cn = STATUS_LABELS.get(status_raw, status_raw or "-")
+    elapsed_str, elapsed_sec = compute_display_elapsed(rec, now_utc=now_utc)
+    if status_raw == "completed" and elapsed_sec >= 180.0:
+        elapsed_str = f"⏱{elapsed_str}"
+
+    drop_pct = max_quota_drop_pct(rec.get("quota_delta_pct"))
+    delta_str = _format_delta(rec.get("quota_delta_pct"))
+    if drop_pct >= 3.0:
+        delta_str = f"🔥{delta_str}"
+
+    full_prompt = rec.get("prompt")
+    if full_prompt is None or full_prompt == "":
+        full_prompt = rec.get("prompt_preview") or ""
+    full_prompt_str = str(full_prompt)
+    prompt_single = full_prompt_str.replace("\r", " ").replace("\n", " ").strip()
+    if len(prompt_single) > 96:
+        prompt_single = prompt_single[:96] + "..."
+
+    full_resp = str(rec.get("response") or "")
+    conv_id = str(rec.get("conversation_id") or "")
+    workspace = str(rec.get("workspace") or "")
+
+    return {
+        "task_id": str(rec.get("task_id") or "-"),
+        "status": status_raw,
+        "status_label": status_cn,
+        "is_active": status_raw.lower() in ACTIVE_STATUSES,
+        "created_at": rec.get("created_at"),
+        "started_at": rec.get("started_at"),
+        "created_local": _format_local_time(rec.get("created_at")),
+        "workspace": workspace,
+        "compact_workspace": _compact_workspace(workspace or "-"),
+        "mode": str(rec.get("mode") or ""),
+        "model": str(rec.get("model") or ""),
+        "pid": rec.get("pid"),
+        "elapsed_text": elapsed_str,
+        "elapsed_sec": elapsed_sec,
+        "tokens_text": format_token_count(rec.get("token_usage")),
+        "delta_text": delta_str,
+        "max_drop_pct": drop_pct,
+        "prompt_preview_short": prompt_single,
+        "prompt_full": full_prompt_str,
+        "response_full": full_resp,
+        "conversation_id": conv_id,
+        "has_prompt": bool(full_prompt_str),
+        "has_response": bool(full_resp),
+        "has_conversation_id": bool(conv_id),
+        "detail_text": format_task_detail_text(rec),
+    }
+
+
+# 允许弹出为独立游离窗口的三类面板规格（默认标题、宽高与最小尺寸）
+_POPOUT_PANEL_SPECS: dict[str, dict[str, Any]] = {
+    "tasks": {
+        "title": "任务看板 - AGY MCP Bridge",
+        "width": 1080,
+        "height": 680,
+        "min_size": (720, 440),
+    },
+    "logs": {
+        "title": "实时日志与安全审计 - AGY MCP Bridge",
+        "width": 1040,
+        "height": 620,
+        "min_size": (680, 380),
+    },
+    "detail": {
+        "title": "任务详情 - AGY MCP Bridge",
+        "width": 860,
+        "height": 720,
+        "min_size": (520, 420),
+    },
+}
+
+
+def build_popout_url(panel_id: str, task_id: str = "") -> str:
+    """构造游离窗口的本地 `file://` URI（严格零端口，仅附加 hash 路由参数）。"""
+    panel = str(panel_id or "").strip().lower()
+    if panel not in _POPOUT_PANEL_SPECS:
+        raise ValueError(f"不支持的游离面板类型: {panel_id}")
+    base_uri = WEB_INDEX_PATH.as_uri()
+    frag = f"panel={urllib.parse.quote(panel, safe='')}"
+    tid = str(task_id or "").strip()
+    if panel == "detail" and tid:
+        frag += f"&task_id={urllib.parse.quote(tid, safe='')}"
+    return f"{base_uri}#{frag}"
+
+
+class MonitorWebAPI:
+    """暴露给 `pywebview` 前端的进程内 `js_api` 桥接对象（零网络端口、零敏感字段）。"""
+
+    def __init__(self, cfg: BridgeConfig | None = None) -> None:
+        self._cfg = cfg or load_config()
+        self._window: Any = None
+        self._action_lock = threading.Lock()
+        self._popout_lock = threading.Lock()
+        self._popout_windows: dict[str, Any] = {}
+        self._is_dark: bool = _detect_windows_dark_mode()
+
+    def _attach_window(self, window: Any) -> None:
+        """绑定底层 pywebview 主窗口实例（内部私有，不向前端暴露）。"""
+        self._window = window
+
+    def _public_host(self) -> str:
+        raw = str(self._cfg.public_base_url or "")
+        return raw.replace("https://", "").replace("http://", "").rstrip("/")
+
+    def _current_popout_ids(self) -> list[str]:
+        with self._popout_lock:
+            return sorted(self._popout_windows.keys())
+
+    @staticmethod
+    def _apply_theme_to_window(window: Any, is_dark: bool) -> bool:
+        if window is None or os.name != "nt":
+            return False
+        try:
+            native = getattr(window, "native", None)
+            handle = getattr(native, "Handle", None)
+            if handle is None:
+                return False
+            hwnd = int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle.ToInt32())
+            return _apply_win11_titlebar_theme(hwnd, bool(is_dark))
+        except Exception:
+            return False
+
+    @staticmethod
+    def _focus_window(window: Any) -> None:
+        if window is None:
+            return
+        try:
+            if hasattr(window, "restore"):
+                window.restore()
+        except Exception:
+            pass
+        if os.name == "nt":
+            try:
+                native = getattr(window, "native", None)
+                handle = getattr(native, "Handle", None)
+                if handle is not None:
+                    hwnd = int(handle.ToInt64()) if hasattr(handle, "ToInt64") else int(handle.ToInt32())
+                    ctypes.windll.user32.ShowWindow(ctypes.c_void_p(hwnd), 9)
+                    ctypes.windll.user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+            except Exception:
+                pass
+
+    def _notify_main_window_popouts(self) -> None:
+        """通知主窗口刷新游离面板状态，使已关闭的游离面板即时停靠归位。"""
+        win = self._window
+        if win is None:
+            return
+        popouts_json = json.dumps(self._current_popout_ids())
+        try:
+            win.evaluate_js(f"window.__agyOnPopoutStateChanged && window.__agyOnPopoutStateChanged({popouts_json});")
+        except Exception:
+            pass
+
+    def _close_all_popouts(self) -> None:
+        """主窗口关闭时清理所有游离窗口，避免留下孤儿进程。"""
+        with self._popout_lock:
+            wins = list(self._popout_windows.values())
+            self._popout_windows.clear()
+        for win in wins:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+    def get_bootstrap(self) -> dict[str, Any]:
+        """返回非敏感基础配置与运行策略（绝不返回密钥或口令）。"""
+        return {
+            "host": self._cfg.host,
+            "port": self._cfg.port,
+            "public_base_url": self._cfg.public_base_url,
+            "public_host": self._public_host(),
+            "policy": read_runtime_policy(self._cfg),
+            "popouts": self._current_popout_ids(),
+        }
+
+    def get_popout_state(self) -> dict[str, Any]:
+        """返回当前处于独立游离窗口状态的面板列表。"""
+        return {"popouts": self._current_popout_ids()}
+
+    def get_task_detail(self, task_id: str) -> dict[str, Any]:
+        """只读读取单条任务完整展示数据，供游离详情窗口低频刷新使用。"""
+        tid = str(task_id or "").strip()
+        if not tid:
+            return {"ok": False, "message": "未指定 task_id", "task": None}
+        tasks_raw = load_recent_tasks(limit=200)
+        rec = next((t for t in tasks_raw if str(t.get("task_id") or "") == tid), None)
+        if not rec:
+            return {"ok": False, "message": f"未找到任务 {tid}", "task": None}
+        return {
+            "ok": True,
+            "task": build_task_view_record(rec, now_utc=datetime.now(timezone.utc)),
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        """实时采集本地健康状态、Funnel 状态、非敏感策略与最近任务列表。"""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            local_fut = pool.submit(check_local_health, self._cfg.host, self._cfg.port)
+            funnel_fut = pool.submit(check_funnel_status)
+            tasks_raw = load_recent_tasks(limit=100)
+            policy = read_runtime_policy(self._cfg)
+            local_ok, local_text = local_fut.result()
+            funnel_ok, funnel_text = funnel_fut.result()
+
+        now_utc = datetime.now(timezone.utc)
+        tasks_view = [build_task_view_record(rec, now_utc=now_utc) for rec in tasks_raw]
+
+        active_cnt = sum(1 for t in tasks_raw if str(t.get("status") or "").lower() in ACTIVE_STATUSES)
+        done_cnt = sum(1 for t in tasks_raw if str(t.get("status") or "").lower() == "completed")
+        fail_cnt = sum(1 for t in tasks_raw if str(t.get("status") or "").lower() in FAILURE_STATUSES)
+
+        return {
+            "host": self._cfg.host,
+            "port": self._cfg.port,
+            "public_base_url": self._cfg.public_base_url,
+            "public_host": self._public_host(),
+            "local_ok": local_ok,
+            "local_text": local_text,
+            "funnel_ok": funnel_ok,
+            "funnel_text": funnel_text,
+            "policy": policy,
+            "tasks": tasks_view,
+            "popouts": self._current_popout_ids(),
+            "counts": {
+                "all": len(tasks_raw),
+                "active": active_cnt,
+                "completed": done_cnt,
+                "failed": fail_cnt,
+            },
+            "synced_at": datetime.now().strftime("%H:%M:%S"),
+        }
+
+    def popout_panel(self, panel_id: str, task_id: str = "") -> dict[str, Any]:
+        """将指定面板弹出为独立原生游离窗口（严格零端口 `file://` URI）。"""
+        panel = str(panel_id or "").strip().lower()
+        spec = _POPOUT_PANEL_SPECS.get(panel)
+        if spec is None:
+            return {"ok": False, "message": f"不支持的游离面板: {panel_id}", "popouts": self._current_popout_ids()}
+
+        tid = str(task_id or "").strip()
+        with self._popout_lock:
+            existing = self._popout_windows.get(panel)
+
+        if existing is not None:
+            if panel == "detail" and tid:
+                try:
+                    existing.evaluate_js(
+                        f"window.__agySelectDetailTask && window.__agySelectDetailTask({json.dumps(tid)});"
+                    )
+                except Exception:
+                    pass
+                try:
+                    existing.set_title(f"任务详情 ({tid}) - AGY MCP Bridge")
+                except Exception:
+                    pass
+            self._focus_window(existing)
+            return {
+                "ok": True,
+                "panel": panel,
+                "reused": True,
+                "message": "已聚焦独立窗口",
+                "popouts": self._current_popout_ids(),
+            }
+
+        try:
+            import webview
+
+            url = build_popout_url(panel, tid)
+            title = f"任务详情 ({tid}) - AGY MCP Bridge" if (panel == "detail" and tid) else str(spec["title"])
+            bg_color = "#1c1c1c" if self._is_dark else "#f3f3f3"
+
+            # 使用 `file://` URI（is_local_url 返回 False），严禁触发内置 HTTP 端口
+            pop_win = webview.create_window(
+                title=title,
+                url=url,
+                js_api=self,
+                width=int(spec["width"]),
+                height=int(spec["height"]),
+                min_size=tuple(spec["min_size"]),
+                background_color=bg_color,
+                text_select=True,
+            )
+            if pop_win is None:
+                return {"ok": False, "message": "创建独立窗口失败", "popouts": self._current_popout_ids()}
+
+            with self._popout_lock:
+                self._popout_windows[panel] = pop_win
+
+            def _on_pop_shown() -> None:
+                self._apply_theme_to_window(pop_win, self._is_dark)
+
+            def _on_pop_closed() -> None:
+                removed = False
+                with self._popout_lock:
+                    if self._popout_windows.get(panel) is pop_win:
+                        self._popout_windows.pop(panel, None)
+                        removed = True
+                if removed:
+                    self._notify_main_window_popouts()
+
+            try:
+                pop_win.events.shown += _on_pop_shown
+                pop_win.events.closed += _on_pop_closed
+            except Exception:
+                pass
+
+            # 尝试立即同步一次标题栏主题（若窗口已完成创建）
+            self._apply_theme_to_window(pop_win, self._is_dark)
+            self._notify_main_window_popouts()
+            return {
+                "ok": True,
+                "panel": panel,
+                "reused": False,
+                "message": "已弹出独立窗口",
+                "popouts": self._current_popout_ids(),
+            }
+        except Exception as exc:
+            return {"ok": False, "message": f"弹出独立窗口失败: {exc}", "popouts": self._current_popout_ids()}
+
+    def dock_panel(self, panel_id: str) -> dict[str, Any]:
+        """关闭指定（或全部）游离窗口并将面板停靠归位到主窗口。"""
+        panel = str(panel_id or "").strip().lower()
+        targets: list[Any] = []
+        with self._popout_lock:
+            if panel == "all":
+                targets = list(self._popout_windows.values())
+                self._popout_windows.clear()
+            elif panel in self._popout_windows:
+                targets = [self._popout_windows.pop(panel)]
+
+        for win in targets:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
+        self._notify_main_window_popouts()
+        return {
+            "ok": True,
+            "panel": panel,
+            "docked_count": len(targets),
+            "popouts": self._current_popout_ids(),
+        }
+
+    def get_usage(self) -> dict[str, Any]:
+        """只读调用 `agy usage --json` 返回配额进度条数据（零模型额度消耗）。"""
+        ok, snap, summary = fetch_usage_snapshot(self._cfg)
+        now_utc = datetime.now(timezone.utc)
+        raw_items = extract_quota_items(snap) if ok else []
+        items: list[dict[str, Any]] = []
+        for item in raw_items:
+            pct = float(item.get("remaining_pct", 0.0))
+            enriched = dict(item)
+            enriched["severity_color"] = quota_severity_color(pct)
+            enriched["countdown"] = format_reset_countdown(item.get("reset_time"), now_utc=now_utc)
+            items.append(enriched)
+        return {
+            "ok": ok,
+            "summary": summary,
+            "items": items,
+            "updated_at": datetime.now().strftime("%H:%M:%S"),
+        }
+
+    def get_logs(self, max_lines: int = 200) -> dict[str, Any]:
+        """只读获取服务日志、安全审计日志与重启日志尾部及安全统计。"""
+        safe_lines = max(50, min(1000, int(max_lines or 200)))
+        server_log = read_text_file_tail(LOG_PATH, max_lines=safe_lines)
+        security_log = read_text_file_tail(SECURITY_LOG_PATH, max_lines=safe_lines)
+        restart_log = read_text_file_tail(RESTART_LOG_PATH, max_lines=safe_lines)
+        return {
+            "logs": {
+                "server": server_log,
+                "security": security_log,
+                "restart": restart_log,
+            },
+            "security_stats": summarize_security_log(security_log),
+        }
+
+    def run_service_action(self, action: str) -> dict[str, Any]:
+        """按白名单执行服务控制动作，串行加锁避免并发冲突。"""
+        actions = {
+            "restart_bridge": lambda: _start_bridge_service(self._cfg),
+            "stop_bridge": lambda: _stop_bridge_service(self._cfg),
+            "funnel_on": lambda: _set_funnel_enabled(self._cfg, True),
+            "funnel_off": lambda: _set_funnel_enabled(self._cfg, False),
+        }
+        handler = actions.get(str(action or "").strip())
+        if handler is None:
+            return {"ok": False, "message": f"未知服务操作: {action}"}
+        if not self._action_lock.acquire(blocking=False):
+            return {"ok": False, "message": "上一项操作仍在执行，请稍候"}
+        try:
+            msg = handler()
+            return {"ok": True, "message": str(msg)}
+        except Exception as exc:
+            return {"ok": False, "message": f"操作失败: {exc}"}
+        finally:
+            self._action_lock.release()
+
+    def kill_task(self, task_id: str) -> dict[str, Any]:
+        """根据 `tasks.json` 只读定位活跃任务 PID 并强制结束其进程树。"""
+        tid = str(task_id or "").strip()
+        if not tid:
+            return {"ok": False, "message": "无效的 task_id"}
+        tasks = load_recent_tasks(limit=200)
+        rec = next((t for t in tasks if str(t.get("task_id") or "") == tid), None)
+        if not rec:
+            return {"ok": False, "message": f"未找到任务 {tid}"}
+        status = str(rec.get("status") or "")
+        if status.lower() not in ACTIVE_STATUSES:
+            return {"ok": False, "message": f"任务 {tid} 当前状态为「{STATUS_LABELS.get(status, status)}」，无需终止"}
+        pid = rec.get("pid")
+        if not isinstance(pid, int) or pid <= 4:
+            return {"ok": False, "message": f"任务 {tid} 暂未记录有效 PID"}
+        try:
+            res = _run_hidden(["taskkill", "/T", "/F", "/PID", str(pid)], timeout_sec=8)
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout).strip()
+                return {"ok": False, "message": detail or f"taskkill 返回码 {res.returncode}"}
+            return {"ok": True, "message": f"已终止任务 {tid}（PID={pid}）"}
+        except Exception as exc:
+            return {"ok": False, "message": f"终止失败: {exc}"}
+
+    def open_project_dir(self) -> dict[str, Any]:
+        """在资源管理器中打开项目根目录。"""
+        try:
+            os.startfile(str(BASE_DIR))
+            return {"ok": True, "message": "已打开项目目录"}
+        except Exception as exc:
+            return {"ok": False, "message": f"打开失败: {exc}"}
+
+    def open_workspace(self, workspace: str) -> dict[str, Any]:
+        """在资源管理器中打开指定任务的工作区目录。"""
+        ws = str(workspace or "").strip()
+        if not ws or not Path(ws).exists():
+            return {"ok": False, "message": f"工作区目录不可访问: {ws or '-'}"}
+        try:
+            os.startfile(ws)
+            return {"ok": True, "message": "已打开工作区目录"}
+        except Exception as exc:
+            return {"ok": False, "message": f"打开失败: {exc}"}
+
+    def open_log_file(self, log_key: str) -> dict[str, Any]:
+        """按白名单打开指定日志文件。"""
+        path_map = {
+            "server": LOG_PATH,
+            "security": SECURITY_LOG_PATH,
+            "restart": RESTART_LOG_PATH,
+        }
+        target = path_map.get(str(log_key or "").strip(), LOG_PATH)
+        if not target.exists():
+            return {"ok": False, "message": f"日志文件尚未生成: {target.name}"}
+        try:
+            os.startfile(str(target))
+            return {"ok": True, "message": f"已打开 {target.name}"}
+        except Exception as exc:
+            return {"ok": False, "message": f"打开失败: {exc}"}
+
+    def copy_text(self, text: str) -> dict[str, Any]:
+        """将文本可靠写入系统剪贴板。"""
+        content = str(text or "")
+        if not content:
+            return {"ok": False, "message": "内容为空"}
+        try:
+            _set_windows_clipboard(content)
+            return {"ok": True, "message": f"已复制 {len(content)} 字符"}
+        except Exception as exc:
+            return {"ok": False, "message": f"复制失败: {exc}"}
+
+    def set_titlebar_theme(self, is_dark: bool) -> dict[str, Any]:
+        """同步主窗口与所有已弹出游离窗口的 Windows 11 标题栏深浅色外观。"""
+        self._is_dark = bool(is_dark)
+        if os.name != "nt":
+            return {"ok": False}
+        any_ok = self._apply_theme_to_window(self._window, self._is_dark)
+        with self._popout_lock:
+            pop_wins = list(self._popout_windows.values())
+        for win in pop_wins:
+            if self._apply_theme_to_window(win, self._is_dark):
+                any_ok = True
+        return {"ok": any_ok}
+
+
+def _enable_high_dpi() -> None:
+    """在 Windows 下开启每监视器高 DPI 感知。"""
     if os.name == "nt":
         for level in (2, 1):
             try:
@@ -1727,9 +2304,84 @@ def main() -> None:
                 break
             except Exception:
                 continue
+
+
+def _launch_tk_monitor() -> None:
+    """启动原生 tkinter 监控窗口（`--tk` 兜底或 WebView 不可用时自动回退）。"""
+    _enable_high_dpi()
     root = tk.Tk()
     MonitorApp(root)
     root.mainloop()
+
+
+def _launch_webview_monitor() -> None:
+    """启动零端口 pywebview 本地桌面壳（严格 `http_server=False` + `file://` URI）。"""
+    if not WEB_INDEX_PATH.exists():
+        raise FileNotFoundError(f"前端入口文件不存在: {WEB_INDEX_PATH}")
+
+    import webview
+
+    _enable_high_dpi()
+    initial_dark = _detect_windows_dark_mode()
+    initial_bg = "#1c1c1c" if initial_dark else "#f3f3f3"
+
+    api = MonitorWebAPI(cfg=load_config())
+    # 使用 `file://` URI 且强制 `http_server=False`，确保 pywebview 不启动任何本地 HTTP 端口
+    window = webview.create_window(
+        title="AGY MCP Bridge 监控上位机",
+        url=WEB_INDEX_PATH.as_uri(),
+        js_api=api,
+        width=1240,
+        height=800,
+        min_size=(820, 560),
+        background_color=initial_bg,
+        text_select=True,
+    )
+    if window is None:
+        raise RuntimeError("pywebview 窗口创建失败")
+    api._attach_window(window)
+
+    def _on_shown() -> None:
+        api.set_titlebar_theme(initial_dark)
+
+    def _on_closed() -> None:
+        api._close_all_popouts()
+
+    try:
+        window.events.shown += _on_shown
+        window.events.closed += _on_closed
+    except Exception:
+        pass
+
+    WEBVIEW_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    webview.start(
+        gui="edgechromium" if os.name == "nt" else None,
+        debug=False,
+        http_server=False,
+        private_mode=False,
+        storage_path=str(WEBVIEW_STORAGE_DIR),
+    )
+
+
+def main(argv: list[str] | None = None) -> None:
+    """主入口：默认启动零端口 pywebview 桌面壳，支持 `--tk` 兜底及启动失败自动回退。"""
+    parser = argparse.ArgumentParser(description="AGY MCP Bridge 本地监控上位机")
+    parser.add_argument(
+        "--tk",
+        action="store_true",
+        help="强制使用原生 tkinter 兜底界面",
+    )
+    args, _unknown = parser.parse_known_args(argv)
+
+    if args.tk:
+        _launch_tk_monitor()
+        return
+
+    try:
+        _launch_webview_monitor()
+    except Exception as exc:
+        _LOGGER.warning("pywebview 启动失败，自动回退原生 Tk 界面: %s", exc)
+        _launch_tk_monitor()
 
 
 if __name__ == "__main__":

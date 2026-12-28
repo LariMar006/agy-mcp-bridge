@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="system">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY MCP Bridge 监控上位机</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部标题与运行策略栏 -->
+    <header class="app-header">
+      <div class="title-row">
+        <div class="title-group">
+          <div class="app-badge" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="16" height="16" fill="none">
+              <rect x="2" y="2" width="7" height="7" rx="2" fill="currentColor" opacity="0.92"></rect>
+              <rect x="11" y="2" width="7" height="7" rx="2" fill="currentColor" opacity="0.55"></rect>
+              <rect x="2" y="11" width="7" height="7" rx="2" fill="currentColor" opacity="0.55"></rect>
+              <rect x="11" y="11" width="7" height="7" rx="2" fill="currentColor" opacity="0.92"></rect>
+            </svg>
+          </div>
+          <div class="title-texts">
+            <h1 class="app-title">AGY MCP Bridge 监控上位机</h1>
+            <p class="app-subtitle" id="headerSubtitle">零端口本地桌面监视器 · 正在初始化连接状态…</p>
+          </div>
+        </div>
+
+        <div class="header-right">
+          <div class="segmented-control theme-switcher" role="group" aria-label="界面主题切换">
+            <button type="button" class="seg-btn active" data-theme-choice="system">跟随系统</button>
+            <button type="button" class="seg-btn" data-theme-choice="light">浅色</button>
+            <button type="button" class="seg-btn" data-theme-choice="dark">深色</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="policy-bar policy-safe" id="policyBar">
+        <div class="policy-alert">
+          <span class="policy-icon" id="policyIcon" aria-hidden="true">✓</span>
+          <span class="policy-message" id="policyMessage">正在读取运行策略…</span>
+        </div>
+        <div class="policy-pills" id="policyPills" aria-label="非敏感运行策略">
+          <span class="pill mono">mode: -</span>
+          <span class="pill mono">max_concurrent: -</span>
+          <span class="pill mono">block_self_dir: -</span>
+          <span class="pill mono">DCR: -</span>
+          <span class="pill mono">timeout: -</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- 顶部 12 列状态卡 -->
+    <section class="status-grid" aria-label="核心服务与配额状态">
+      <!-- 本地桥接：3 列 -->
+      <article class="card status-card span-3" id="cardLocal">
+        <div class="card-head">
+          <div class="card-head-left">
+            <span class="status-dot dot-muted" id="localDot" aria-hidden="true"></span>
+            <h2 class="card-title">本地桥接</h2>
+          </div>
+          <span class="card-tag mono" id="localEndpoint">127.0.0.1:8765</span>
+        </div>
+        <div class="card-metric" id="localValue">检测中…</div>
+        <div class="card-sub" id="localSub">健康检查 /health</div>
+      </article>
+
+      <!-- 公网 Funnel：3 列 -->
+      <article class="card status-card span-3" id="cardFunnel">
+        <div class="card-head">
+          <div class="card-head-left">
+            <span class="status-dot dot-muted" id="funnelDot" aria-hidden="true"></span>
+            <h2 class="card-title">公网 Funnel</h2>
+          </div>
+          <span class="card-tag mono" id="funnelHost" title="">HTTPS 443</span>
+        </div>
+        <div class="card-metric" id="funnelValue">检测中…</div>
+        <div class="card-sub" id="funnelSub">Tailscale HTTPS 443</div>
+      </article>
+
+      <!-- 账户配额：6 列 -->
+      <article class="card quota-card span-6" id="cardQuota">
+        <div class="card-head">
+          <div class="card-head-left">
+            <span class="status-dot dot-muted" id="quotaDot" aria-hidden="true"></span>
+            <h2 class="card-title">账户配额</h2>
+            <span class="subtle-tag">零消耗查询</span>
+          </div>
+          <span class="card-meta mono" id="quotaUpdatedAt">查询中…</span>
+        </div>
+        <div class="quota-body" id="quotaBody">
+          <div class="quota-placeholder" id="quotaSummary">正在查询 Antigravity 配额…</div>
+        </div>
+      </article>
+    </section>
+
+    <!-- 分区操作工具栏 -->
+    <section class="toolbar" aria-label="控制操作栏">
+      <div class="toolbar-groups">
+        <div class="btn-group" role="group" aria-label="常规操作">
+          <button type="button" class="btn btn-primary" id="btnRefreshAll">立即刷新</button>
+          <button type="button" class="btn btn-secondary" id="btnRefreshUsage">刷新配额</button>
+          <button type="button" class="btn btn-secondary" id="btnOpenProject">打开项目目录</button>
+        </div>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <div class="btn-group" role="group" aria-label="服务控制">
+          <button type="button" class="btn btn-secondary" id="btnRestartBridge" data-service-action="restart_bridge">重启桥接</button>
+        </div>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <div class="btn-group" role="group" aria-label="高危操作">
+          <button type="button" class="btn btn-danger-subtle" id="btnStopBridge" data-service-action="stop_bridge">停止桥接</button>
+          <button type="button" class="btn btn-warn-subtle" id="btnToggleFunnel" data-funnel-target="on">开启 Funnel</button>
+        </div>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <div class="btn-group view-toggles" role="group" aria-label="面板显隐开关">
+          <button type="button" class="toggle-pill active" id="btnToggleTasksPane" aria-pressed="true" title="隐藏或显示任务看板">
+            <span class="toggle-dot" aria-hidden="true"></span>
+            <span class="toggle-label">任务看板</span>
+          </button>
+          <button type="button" class="toggle-pill active" id="btnToggleLogsPane" aria-pressed="true" title="隐藏或显示实时日志">
+            <span class="toggle-dot" aria-hidden="true"></span>
+            <span class="toggle-label">实时日志</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="feedback-bar" id="feedbackBar" role="status" aria-live="polite">
+        <span class="feedback-spinner hidden" id="feedbackSpinner" aria-hidden="true"></span>
+        <span class="feedback-text" id="feedbackText">就绪</span>
+      </div>
+    </section>
+
+    <!-- 可拖动上下分栏主体 -->
+    <main class="split-workspace" id="splitWorkspace">
+      <!-- 上区：任务看板 + 右侧详情滑出抽屉 -->
+      <section class="pane pane-top card" id="paneTop" aria-label="任务看板">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <h2 class="pane-title">任务看板</h2>
+            <span class="pane-count mono" id="taskCountLabel">0 / 0</span>
+          </div>
+
+          <div class="pane-controls">
+            <div class="filter-pills" id="taskFilterGroup" role="tablist" aria-label="任务状态筛选">
+              <button type="button" class="filter-pill active" data-status-filter="all">全部 <span class="pill-num mono" id="cntAll">0</span></button>
+              <button type="button" class="filter-pill" data-status-filter="active">活跃 <span class="pill-num mono" id="cntActive">0</span></button>
+              <button type="button" class="filter-pill" data-status-filter="completed">已完成 <span class="pill-num mono" id="cntCompleted">0</span></button>
+              <button type="button" class="filter-pill" data-status-filter="failed">异常 <span class="pill-num mono" id="cntFailed">0</span></button>
+            </div>
+
+            <div class="search-box">
+              <input
+                type="search"
+                id="taskSearchInput"
+                class="text-input"
+                placeholder="搜索 task_id / 工作区 / 提示词…"
+                autocomplete="off"
+              />
+              <button type="button" class="btn-icon hidden" id="btnClearTaskSearch" title="清空搜索" aria-label="清空搜索">×</button>
+            </div>
+
+            <button type="button" class="btn-icon popout-btn" id="btnPopoutTasks" title="弹出任务看板为独立窗口" aria-label="弹出任务看板为独立窗口">⧉</button>
+            <button type="button" class="btn btn-secondary btn-sm dock-only hidden" id="btnDockTasks" title="关闭独立窗口并停靠回主窗">停靠归位</button>
+            <button type="button" class="btn-icon pane-close-btn" id="btnCloseTasksPane" title="隐藏任务看板" aria-label="隐藏任务看板">×</button>
+          </div>
+        </div>
+
+        <div class="task-content-wrap" id="taskContentWrap">
+          <div class="table-viewport" id="taskTableViewport">
+            <table class="data-table" id="taskTable">
+              <thead>
+                <tr>
+                  <th class="col-time">时间</th>
+                  <th class="col-status">状态</th>
+                  <th class="col-id">任务 ID</th>
+                  <th class="col-ws">工作区</th>
+                  <th class="col-num">耗时</th>
+                  <th class="col-num">Tokens</th>
+                  <th class="col-delta">配额差值</th>
+                  <th class="col-prompt">提示词预览</th>
+                </tr>
+              </thead>
+              <tbody id="taskTableBody">
+                <tr class="empty-row">
+                  <td colspan="8">正在加载任务记录…</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 右侧详情滑出面板（支持左边缘拖拽调宽与独立弹出） -->
+          <aside class="detail-drawer hidden" id="taskDetailDrawer" aria-label="任务完整详情">
+            <div
+              class="drawer-resizer"
+              id="drawerResizer"
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="拖动调整任务详情抽屉宽度，双击复位默认宽度"
+              title="拖动调整宽度（双击复位 44%）"
+            ></div>
+            <div class="drawer-header">
+              <div class="drawer-title-row">
+                <div class="drawer-title-group">
+                  <span class="status-badge" id="detailStatusBadge">-</span>
+                  <h3 class="drawer-title mono" id="detailTaskId">-</h3>
+                  <span class="drawer-meta mono" id="detailMetaLine">-</span>
+                </div>
+                <div class="drawer-header-right">
+                  <div class="segmented-control segmented-xs" id="detailViewToggle" role="group" aria-label="详情视图模式">
+                    <button type="button" class="seg-btn active" data-detail-view="pretty">美化</button>
+                    <button type="button" class="seg-btn" data-detail-view="raw">原文</button>
+                  </div>
+                  <button type="button" class="btn-icon popout-btn" id="btnPopoutDetail" title="弹出任务详情为独立窗口" aria-label="弹出任务详情为独立窗口">⧉</button>
+                  <button type="button" class="btn btn-secondary btn-xs dock-only hidden" id="btnDockDetail" title="停靠回主窗">停靠</button>
+                  <button type="button" class="btn-icon pane-close-btn" id="btnCloseDetail" title="关闭详情 (Esc)" aria-label="关闭详情">×</button>
+                </div>
+              </div>
+              <div class="drawer-actions">
+                <button type="button" class="btn btn-primary btn-xs" id="btnCopyDetail">复制详情</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnCopyPrompt">Prompt</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnCopyResponse">Response</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnCopyConvId">Conv ID</button>
+                <button type="button" class="btn btn-secondary btn-xs" id="btnOpenWorkspace">工作区</button>
+                <button type="button" class="btn btn-danger-subtle btn-xs hidden" id="btnKillTask">终止</button>
+              </div>
+            </div>
+            <div class="drawer-body" id="detailBodyViewport">
+              <div class="detail-pretty" id="detailPrettyContent"></div>
+              <pre class="detail-pre mono hidden" id="detailTextContent"></pre>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- 可拖动分栏条（双击复位默认比例） -->
+      <div
+        class="splitter"
+        id="workspaceSplitter"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="拖动调整任务看板与实时日志高度比例，双击复位默认比例"
+        title="拖动调整上下高度（双击复位默认比例）"
+        tabindex="0"
+      >
+        <div class="splitter-grip" aria-hidden="true"></div>
+      </div>
+
+      <!-- 下区：实时日志与安全审计 -->
+      <section class="pane pane-bottom card" id="paneBottom" aria-label="实时日志">
+        <div class="pane-header">
+          <div class="pane-title-group">
+            <div class="segmented-control log-tabs" id="logTabGroup" role="tablist" aria-label="日志源切换">
+              <button type="button" class="seg-btn active" data-log-tab="server" role="tab" aria-selected="true">服务日志</button>
+              <button type="button" class="seg-btn" data-log-tab="security" role="tab" aria-selected="false">安全审计</button>
+              <button type="button" class="seg-btn" data-log-tab="restart" role="tab" aria-selected="false">重启日志</button>
+            </div>
+            <span class="sec-summary mono" id="securityStatsText">安全审计：-</span>
+          </div>
+
+          <div class="pane-controls">
+            <div class="search-box search-box-sm">
+              <input
+                type="search"
+                id="logFilterInput"
+                class="text-input"
+                placeholder="过滤关键字…"
+                autocomplete="off"
+              />
+              <button type="button" class="btn-icon hidden" id="btnClearLogFilter" title="清空过滤" aria-label="清空过滤">×</button>
+            </div>
+
+            <label class="select-wrap" title="读取末尾日志行数">
+              <span class="control-label">行数</span>
+              <select id="logLinesSelect" class="select-input mono">
+                <option value="150">150</option>
+                <option value="200" selected>200</option>
+                <option value="350">350</option>
+                <option value="500">500</option>
+              </select>
+            </label>
+
+            <label class="switch-wrap">
+              <input type="checkbox" id="autoScrollToggle" checked />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="control-label">自动滚底</span>
+            </label>
+
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCopyLog">复制视图</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnOpenLogFile">打开文件</button>
+            <button type="button" class="btn-icon popout-btn" id="btnPopoutLogs" title="弹出实时日志为独立窗口" aria-label="弹出实时日志为独立窗口">⧉</button>
+            <button type="button" class="btn btn-secondary btn-sm dock-only hidden" id="btnDockLogs" title="关闭独立窗口并停靠回主窗">停靠归位</button>
+            <button type="button" class="btn-icon pane-close-btn" id="btnCloseLogsPane" title="隐藏实时日志" aria-label="隐藏实时日志">×</button>
+          </div>
+        </div>
+
+        <div class="log-viewport mono" id="logViewport" tabindex="0" aria-label="日志内容区域">
+          <div class="log-line log-muted">正在加载日志…</div>
+        </div>
+      </section>
+
+      <!-- 两面板均隐藏或全部弹出游离时的空态提示 -->
+      <section class="workspace-empty card hidden" id="workspaceEmptyState" aria-label="工作区空态提示">
+        <div class="empty-icon" aria-hidden="true">⧉</div>
+        <h3 class="empty-title" id="emptyStateTitle">工作区面板已全部隐藏</h3>
+        <p class="empty-desc" id="emptyStateDesc">点击下方按钮可一键恢复「任务看板」与「实时日志」，或在上方工具栏按需重新开启。</p>
+        <div class="empty-actions">
+          <button type="button" class="btn btn-primary" id="btnRestorePanels">一键恢复全部面板</button>
+          <button type="button" class="btn btn-secondary hidden" id="btnDockAllPopouts">全部游离窗口停靠归位</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 页内 Fluent 2 确认弹窗（替代浏览器原生 confirm） -->
+  <div class="modal-backdrop hidden" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalMessage">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <span class="modal-badge" id="modalBadge" aria-hidden="true">!</span>
+        <h3 class="modal-title" id="modalTitle">确认操作</h3>
+      </div>
+      <p class="modal-message" id="modalMessage"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="btnModalCancel">取消</button>
+        <button type="button" class="btn btn-danger" id="btnModalConfirm">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻提示 Toast -->
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
