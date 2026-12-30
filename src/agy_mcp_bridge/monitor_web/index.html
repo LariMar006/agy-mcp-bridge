@@ -128,6 +128,19 @@
             <span class="toggle-label">实时日志</span>
           </button>
         </div>
+
+        <div class="toolbar-divider" aria-hidden="true"></div>
+
+        <div class="btn-group notify-controls" role="group" aria-label="桌面通知与提示音控制">
+          <button type="button" class="toggle-pill active" id="btnNotifyMode" aria-pressed="true" title="切换 Windows 原生通知模式：全部 / 仅告警 / 关闭">
+            <span class="notify-icon" id="notifyModeIcon" aria-hidden="true"></span>
+            <span class="toggle-label" id="notifyModeLabel">通知：全部</span>
+          </button>
+          <button type="button" class="toggle-pill active" id="btnNotifyMute" aria-pressed="false" title="切换 Windows 原生通知提示音：有声 / 静音">
+            <span class="notify-icon" id="notifyMuteIcon" aria-hidden="true"></span>
+            <span class="toggle-label" id="notifyMuteLabel">有声</span>
+          </button>
+        </div>
       </div>
 
       <div class="feedback-bar" id="feedbackBar" role="status" aria-live="polite">

@@ -8,6 +8,39 @@
   const VISIBILITY_STORAGE_KEY = "agy_monitor_panel_visibility";
   const DRAWER_WIDTH_STORAGE_KEY = "agy_monitor_drawer_width";
   const DETAIL_VIEW_STORAGE_KEY = "agy_monitor_detail_view";
+  const NOTIFY_PREFS_STORAGE_KEY = "agy_monitor_notification_prefs";
+
+  const VALID_NOTIFY_MODES = ["all", "alerts_only", "off"];
+  const NOTIFY_MODE_LABELS = {
+    all: "通知：全部",
+    alerts_only: "通知：仅告警",
+    off: "通知：关闭",
+  };
+  const NOTIFY_MODE_SHORT = {
+    all: "全部",
+    alerts_only: "仅告警",
+    off: "关闭",
+  };
+  const SVG_BELL_ON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M12 6a4 4 0 1 0-8 0c0 3.2-1.3 4.5-2 5h12c-.7-.5-2-1.8-2-5Z"/>' +
+    '<path d="M6.7 13a1.5 1.5 0 0 0 2.6 0"/></svg>';
+  const SVG_BELL_OFF =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M5.7 2.8A4 4 0 0 1 12 6c0 1.8.4 3 .9 3.8"/>' +
+    '<path d="M4.2 6c0 3-1.2 4.3-2.2 5h8.8"/>' +
+    '<path d="M6.7 13a1.5 1.5 0 0 0 2.6 0"/>' +
+    '<path d="M2 2l12 12"/></svg>';
+  const SVG_SOUND_ON =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M2.5 6.2H5l3.3-2.7v9L5 9.8H2.5a.5.5 0 0 1-.5-.5V6.7a.5.5 0 0 1 .5-.5Z"/>' +
+    '<path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8"/>' +
+    '<path d="M12.7 3.8a6 6 0 0 1 0 8.4"/></svg>';
+  const SVG_SOUND_OFF =
+    '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M2.5 6.2H5l3.3-2.7v9L5 9.8H2.5a.5.5 0 0 1-.5-.5V6.7a.5.5 0 0 1 .5-.5Z"/>' +
+    '<path d="M11 6l3 4"/>' +
+    '<path d="M14 6l-3 4"/></svg>';
 
   const DEFAULT_SPLIT_RATIO = 56;
   const DEFAULT_DRAWER_WIDTH_PCT = 44;
@@ -39,6 +72,8 @@
     dockBusy: false,
     showTasksPane: true,
     showLogsPane: true,
+    notifyMode: "all",
+    notifyMuted: false,
     splitRatio: DEFAULT_SPLIT_RATIO,
     drawerWidthPct: DEFAULT_DRAWER_WIDTH_PCT,
     detailViewMode: "pretty",
@@ -93,6 +128,12 @@
       "btnToggleFunnel",
       "btnToggleTasksPane",
       "btnToggleLogsPane",
+      "btnNotifyMode",
+      "notifyModeIcon",
+      "notifyModeLabel",
+      "btnNotifyMute",
+      "notifyMuteIcon",
+      "notifyMuteLabel",
       "feedbackSpinner",
       "feedbackText",
       "splitWorkspace",
@@ -323,6 +364,74 @@
       setFeedback(`复制失败：${err.message || err}`);
       showToast("复制失败");
     }
+  }
+
+  /* ========================================================================
+     Windows 原生桌面通知模式与静音偏好控制（localStorage + 后端同步）
+     ======================================================================== */
+
+  function loadNotificationPrefs() {
+    try {
+      const raw = safeStorageGet(NOTIFY_PREFS_STORAGE_KEY, "");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && VALID_NOTIFY_MODES.includes(parsed.mode)) {
+          state.notifyMode = parsed.mode;
+        }
+        if (parsed && typeof parsed.muted === "boolean") {
+          state.notifyMuted = parsed.muted;
+        }
+      }
+    } catch (_err) {
+      // 回退默认值（全部通知 + 有声）
+    }
+  }
+
+  function saveNotificationPrefs() {
+    safeStorageSet(
+      NOTIFY_PREFS_STORAGE_KEY,
+      JSON.stringify({ mode: state.notifyMode, muted: state.notifyMuted })
+    );
+  }
+
+  function renderNotificationControls() {
+    if (el.btnNotifyMode) {
+      const mode = VALID_NOTIFY_MODES.includes(state.notifyMode) ? state.notifyMode : "all";
+      el.btnNotifyMode.classList.toggle("active", mode === "all");
+      el.btnNotifyMode.classList.toggle("popped", mode === "alerts_only");
+      el.btnNotifyMode.setAttribute("aria-pressed", mode !== "off" ? "true" : "false");
+      if (el.notifyModeIcon) {
+        el.notifyModeIcon.innerHTML = mode === "off" ? SVG_BELL_OFF : SVG_BELL_ON;
+      }
+      if (el.notifyModeLabel) {
+        el.notifyModeLabel.textContent = NOTIFY_MODE_LABELS[mode] || "通知：全部";
+      }
+      const nextIdx = (VALID_NOTIFY_MODES.indexOf(mode) + 1) % VALID_NOTIFY_MODES.length;
+      const nextLabel = NOTIFY_MODE_SHORT[VALID_NOTIFY_MODES[nextIdx]];
+      el.btnNotifyMode.title = `当前桌面通知模式：${NOTIFY_MODE_SHORT[mode]}（点击切换为「${nextLabel}」）`;
+    }
+
+    if (el.btnNotifyMute) {
+      const muted = Boolean(state.notifyMuted);
+      el.btnNotifyMute.classList.toggle("active", !muted);
+      el.btnNotifyMute.classList.toggle("is-dimmed", state.notifyMode === "off");
+      el.btnNotifyMute.setAttribute("aria-pressed", muted ? "true" : "false");
+      if (el.notifyMuteIcon) {
+        el.notifyMuteIcon.innerHTML = muted ? SVG_SOUND_OFF : SVG_SOUND_ON;
+      }
+      if (el.notifyMuteLabel) {
+        el.notifyMuteLabel.textContent = muted ? "静音" : "有声";
+      }
+      el.btnNotifyMute.title = muted
+        ? "当前通知已静音（点击开启系统默认提示音）"
+        : "当前通知开启系统默认提示音（点击静音）";
+    }
+  }
+
+  function syncNotificationPrefsToBackend() {
+    const api = getApi();
+    if (!api || typeof api.set_notification_prefs !== "function") return;
+    api.set_notification_prefs(state.notifyMode, state.notifyMuted).catch(() => {});
   }
 
   /* ========================================================================
@@ -1355,6 +1464,29 @@
       applyWorkspaceLayout();
     });
 
+    // 工具栏 Windows 原生通知模式与静音切换
+    if (el.btnNotifyMode) {
+      el.btnNotifyMode.addEventListener("click", () => {
+        const idx = VALID_NOTIFY_MODES.indexOf(state.notifyMode);
+        const nextMode = VALID_NOTIFY_MODES[(idx + 1) % VALID_NOTIFY_MODES.length];
+        state.notifyMode = nextMode;
+        saveNotificationPrefs();
+        renderNotificationControls();
+        syncNotificationPrefsToBackend();
+        showToast(`桌面通知：${NOTIFY_MODE_SHORT[nextMode]}`);
+      });
+    }
+
+    if (el.btnNotifyMute) {
+      el.btnNotifyMute.addEventListener("click", () => {
+        state.notifyMuted = !state.notifyMuted;
+        saveNotificationPrefs();
+        renderNotificationControls();
+        syncNotificationPrefsToBackend();
+        showToast(state.notifyMuted ? "通知提示音已静音" : "通知提示音已开启");
+      });
+    }
+
     // 空态一键恢复 / 一键全部归位
     el.btnRestorePanels.addEventListener("click", () => {
       state.showTasksPane = true;
@@ -1656,7 +1788,9 @@
       return;
     }
 
-    // 主窗口模式
+    // 主窗口模式：立即将本地持久化的通知偏好同步给 Python 后端
+    syncNotificationPrefsToBackend();
+
     try {
       const initData = await api.get_bootstrap();
       if (initData) {
@@ -1701,6 +1835,8 @@
     initTheme();
     applyDetailViewMode(safeStorageGet(DETAIL_VIEW_STORAGE_KEY, "pretty"), false);
     loadPanelVisibility();
+    loadNotificationPrefs();
+    renderNotificationControls();
     initSplitter();
     initDrawerResizer();
     applyWorkspaceLayout();

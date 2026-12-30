@@ -880,6 +880,25 @@ select {
   background: var(--warn-fg);
 }
 
+.notify-icon {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.notify-icon svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.toggle-pill.is-dimmed {
+  opacity: 0.65;
+}
+
 .segmented-xs .seg-btn {
   padding: var(--space-2) var(--space-8);
   font-size: var(--text-xs);

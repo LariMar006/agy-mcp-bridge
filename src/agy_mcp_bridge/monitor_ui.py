@@ -41,6 +41,11 @@ if str(SRC_DIR) not in sys.path:
 
 from agy_mcp_bridge.agy_runner import _build_child_env, _parse_usage_snapshot
 from agy_mcp_bridge.config import CONFIG_PATH, STATE_DIR, BridgeConfig, load_config
+from agy_mcp_bridge.notifier import (
+    MonitorNotificationTracker,
+    NotificationEvent,
+    WindowsToastDispatcher,
+)
 
 TASKS_PATH = STATE_DIR / "tasks.json"
 LOG_PATH = STATE_DIR / "server.log"
@@ -1901,13 +1906,25 @@ def build_popout_url(panel_id: str, task_id: str = "") -> str:
 class MonitorWebAPI:
     """暴露给 `pywebview` 前端的进程内 `js_api` 桥接对象（零网络端口、零敏感字段）。"""
 
-    def __init__(self, cfg: BridgeConfig | None = None) -> None:
+    def __init__(
+        self,
+        cfg: BridgeConfig | None = None,
+        *,
+        notification_tracker: MonitorNotificationTracker | None = None,
+        toast_dispatcher: WindowsToastDispatcher | None = None,
+    ) -> None:
         self._cfg = cfg or load_config()
         self._window: Any = None
         self._action_lock = threading.Lock()
         self._popout_lock = threading.Lock()
         self._popout_windows: dict[str, Any] = {}
         self._is_dark: bool = _detect_windows_dark_mode()
+        self._notification_tracker = notification_tracker or MonitorNotificationTracker(
+            mode="all",
+            muted=False,
+            offline_threshold=3,
+        )
+        self._toast_dispatcher = toast_dispatcher or WindowsToastDispatcher()
 
     def _attach_window(self, window: Any) -> None:
         """绑定底层 pywebview 主窗口实例（内部私有，不向前端暴露）。"""
@@ -1967,7 +1984,7 @@ class MonitorWebAPI:
             pass
 
     def _close_all_popouts(self) -> None:
-        """主窗口关闭时清理所有游离窗口，避免留下孤儿进程。"""
+        """主窗口关闭时清理所有游离窗口并停止通知后台线程，避免留下孤儿进程。"""
         with self._popout_lock:
             wins = list(self._popout_windows.values())
             self._popout_windows.clear()
@@ -1976,6 +1993,45 @@ class MonitorWebAPI:
                 win.destroy()
             except Exception:
                 pass
+        try:
+            self._toast_dispatcher.shutdown()
+        except Exception:
+            pass
+
+    def focus_main_window(self) -> dict[str, Any]:
+        """将监控上位机主窗口恢复并置前。"""
+        self._focus_window(self._window)
+        return {"ok": self._window is not None}
+
+    def get_notification_prefs(self) -> dict[str, Any]:
+        """返回当前后端生效的桌面通知模式与静音偏好。"""
+        prefs = self._notification_tracker.get_preferences()
+        return {"ok": True, **prefs}
+
+    def set_notification_prefs(
+        self,
+        mode: str | None = None,
+        muted: bool | None = None,
+    ) -> dict[str, Any]:
+        """同步前端通知偏好（模式：all/alerts_only/off；静音：bool）到后端状态机。"""
+        prefs = self._notification_tracker.set_preferences(mode=mode, muted=muted)
+        return {"ok": True, **prefs}
+
+    def _dispatch_notifications(self, local_ok: bool, local_text: str, tasks_raw: list[dict[str, Any]]) -> None:
+        """推进防打扰通知状态机，并通过后台守护线程异步发送原生 Toast（异常静默降级）。"""
+        try:
+            events = self._notification_tracker.observe(
+                local_ok=local_ok,
+                health_detail=local_text,
+                tasks=tasks_raw,
+            )
+            if not events:
+                return
+            is_muted = self._notification_tracker.muted
+            for event in events:
+                self._toast_dispatcher.enqueue(event, muted=is_muted)
+        except Exception as exc:
+            _LOGGER.debug("通知状态机调度异常（已降级忽略）: %s", exc)
 
     def get_bootstrap(self) -> dict[str, Any]:
         """返回非敏感基础配置与运行策略（绝不返回密钥或口令）。"""
@@ -1986,6 +2042,7 @@ class MonitorWebAPI:
             "public_host": self._public_host(),
             "policy": read_runtime_policy(self._cfg),
             "popouts": self._current_popout_ids(),
+            "notification_prefs": self._notification_tracker.get_preferences(),
         }
 
     def get_popout_state(self) -> dict[str, Any]:
@@ -2015,6 +2072,8 @@ class MonitorWebAPI:
             policy = read_runtime_policy(self._cfg)
             local_ok, local_text = local_fut.result()
             funnel_ok, funnel_text = funnel_fut.result()
+
+        self._dispatch_notifications(local_ok=local_ok, local_text=local_text, tasks_raw=tasks_raw)
 
         now_utc = datetime.now(timezone.utc)
         tasks_view = [build_task_view_record(rec, now_utc=now_utc) for rec in tasks_raw]
